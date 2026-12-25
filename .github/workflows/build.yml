@@ -1,0 +1,31 @@
+name: Build NDS Game
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - name: Download project code
+        uses: actions/checkout@v4
+
+      - name: Prepare official NDS Makefile
+        run: |
+          MAKEFILE_PATH=$(find /opt/devkitpro/examples/nds -path "*hello_world/Makefile" 2>/dev/null | head -n 1)
+          if [ -z "$MAKEFILE_PATH" ]; then
+            dkp-pacman -Sy --noconfirm nds-examples
+            MAKEFILE_PATH=$(find /opt/devkitpro/examples/nds -path "*hello_world/Makefile" 2>/dev/null | head -n 1)
+          fi
+          cp "$MAKEFILE_PATH" ./Makefile
+
+      - name: Compile .nds game
+        run: make
+
+      - name: Save .nds file for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: shapez-dsi-test
+          path: "*.nds"

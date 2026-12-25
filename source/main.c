@@ -796,7 +796,7 @@ int main(void) {
     int lastTx = -1, lastTy = -1;
     int draggingGrid = 0;
 
-    while (pmMainLoop()) {
+    while (1) {
         scanKeys();
         u32 down = keysDown();
         u32 held = keysHeld();

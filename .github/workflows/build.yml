@@ -1,4 +1,4 @@
-name: Build NDS Game
+name: Build NDS Game (BlocksDS)
 
 on:
   push:
@@ -7,67 +7,75 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: devkitpro/devkitarm:latest
+    container: skylyrac/blocksds:slim-latest
     steps:
       - name: Download project code
         uses: actions/checkout@v4
 
-      - name: Prepare official NDS Makefile and test ROM
+      - name: Prepare BlocksDS Makefile
         run: |
-          if [ ! -f /opt/devkitpro/examples/nds/hello_world/Makefile ]; then
-            dkp-pacman -Sy --noconfirm nds-examples
+          BSD="${BLOCKSDS:-/opt/blocksds/core}"
+          BEXT="${BLOCKSDSEXT:-/opt/blocksds/external}"
+          if [ ! -d "$BSD" ] && [ -d /opt/wonderful/thirdparty/blocksds/core ]; then
+            BSD="/opt/wonderful/thirdparty/blocksds/core"
           fi
-          MAKEFILE_PATH=/opt/devkitpro/examples/nds/hello_world/Makefile
-          if [ ! -f "$MAKEFILE_PATH" ]; then
-            MAKEFILE_PATH=$(find /opt/devkitpro/examples/nds -maxdepth 4 -name Makefile -path "*hello_world*" 2>/dev/null | head -n 1)
+          if [ ! -d "$BEXT" ] && [ -d /opt/wonderful/thirdparty/blocksds/external ]; then
+            BEXT="/opt/wonderful/thirdparty/blocksds/external"
           fi
-          if [ -z "$MAKEFILE_PATH" ]; then
-            echo "ERROR: Could not find hello_world Makefile"
-            exit 1
-          fi
-          cp -f "$MAKEFILE_PATH" ./Makefile
-
-          HELLO_DIR=$(dirname "$MAKEFILE_PATH")
-          rm -rf /tmp/hello_test
-          cp -r "$HELLO_DIR" /tmp/hello_test
-          if make -C /tmp/hello_test; then
-            HELLO_NDS=$(find /tmp/hello_test -maxdepth 1 -name "*.nds" | head -n 1)
-            if [ -n "$HELLO_NDS" ]; then
-              cp "$HELLO_NDS" ./official-hello-world.nds
+          if [ -f "$BSD/sys/default_makefiles/rom_arm9/Makefile" ]; then
+            printf '%s\n' \
+              "export BLOCKSDS := $BSD" \
+              "export BLOCKSDSEXT := $BEXT" \
+              "NAME := shapez-dsi" \
+              "SOURCEDIRS := source" \
+              'include $(BLOCKSDS)/sys/default_makefiles/rom_arm9/Makefile' \
+              > ./Makefile
+          else
+            TEMPLATE_MK=$(find "$BSD" -maxdepth 4 -name "Makefile" -path "*rom_arm9*" 2>/dev/null | head -n 1)
+            if [ -z "$TEMPLATE_MK" ]; then
+              echo "ERROR: Could not find rom_arm9 Makefile under $BSD"
+              ls -la /opt/blocksds /opt/wonderful/thirdparty/blocksds 2>/dev/null || true
+              exit 1
             fi
+            cp -f "$TEMPLATE_MK" ./Makefile
+            sed -i 's/^NAME[[:space:]]*:=[[:space:]]*.*/NAME := shapez-dsi/' ./Makefile || true
           fi
+          echo "=== BlocksDS Makefile ==="
+          cat ./Makefile
 
       - name: Compile shapez-dsi.nds
         run: make
 
-      - name: Collect build diagnostics
+      - name: Collect build info
         run: |
           {
             echo "=== Source Files ==="
             ls -lh source/ 2>/dev/null || true
             echo ""
-            echo "=== Packages ==="
-            dkp-pacman -Q libnds calico nds-examples devkitARM ndstool 2>/dev/null || true
-            echo ""
             echo "=== Output Files ==="
             ls -lh *.nds 2>/dev/null || true
             echo ""
             echo "=== ROM Headers ==="
+            BSD="${BLOCKSDS:-/opt/blocksds/core}"
+            if [ ! -d "$BSD" ] && [ -d /opt/wonderful/thirdparty/blocksds/core ]; then
+              BSD="/opt/wonderful/thirdparty/blocksds/core"
+            fi
             for f in *.nds; do
               [ -f "$f" ] || continue
               echo "--- $f ---"
-              ndstool -i "$f" 2>/dev/null || true
+              if command -v ndstool >/dev/null 2>&1; then
+                ndstool -i "$f" 2>/dev/null || true
+              elif [ -x "$BSD/tools/ndstool/ndstool" ]; then
+                "$BSD/tools/ndstool/ndstool" -i "$f" 2>/dev/null || true
+              fi
             done
-            echo ""
-            echo "=== Makefile ==="
-            cat ./Makefile
           } > build-info.txt
           cat build-info.txt
 
-      - name: Save .nds files and diagnostics
+      - name: Save .nds file and diagnostics
         uses: actions/upload-artifact@v4
         with:
-          name: shapez-dsi-test
+          name: shapez-dsi-blocksds
           path: |
             *.nds
             build-info.txt

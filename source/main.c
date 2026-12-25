@@ -798,124 +798,69 @@ static void drawShapeShadow(int cx, int cy, int r, u16 item, u16 scol) {
     (void)cx; (void)cy; (void)r; (void)item; (void)scol;
 }
 
+// 4x supersampled vector rasterizer: smooth edges while keeping native DS framebuffer.
+
+// Coordinates are in 1/16 pixel units. Each quadrant is an independent shape piece.
+static int vectorShapeInside(int st, int q, int rx, int ry, int r16) {
+    if (rx < 0 || ry < 0 || rx >= r16 || ry >= r16) return 0;
+    if (st == SHAPE_CIRCLE) return rx * rx + ry * ry <= r16 * r16;
+    if (st == SHAPE_SQUARE) return 1;
+    if (st == SHAPE_STAR) return (2 * ry <= r16 + rx && 2 * rx <= r16 + ry);
+    if (st == SHAPE_WINDMILL) {
+        int u = (q == 0 || q == 2) ? ry : rx;
+        int v = (q == 0 || q == 2) ? rx : ry;
+        return 2 * v <= r16 + u;
+    }
+    return 0;
+}
+
 static void drawShape(int cx, int cy, int r, u16 item) {
-    if (item == ITEM_NONE) return;
-
-    if (isPaint(item)) {
-        u16 col = getColorRGB(paintColorID(item));
-        u16 dark = C15(4, 5, 7);
-        int thick = (r >= 10) ? 2 : 1;
-        int r2 = r * r;
-        int inner = (r - thick) * (r - thick);
-        for (int dy = -r; dy <= r; dy++) {
-            for (int dx = -r; dx <= r; dx++) {
-                int d2 = dx * dx + dy * dy;
-                if (d2 <= r2) putPixel(cx + dx, cy + dy, (d2 >= inner && r >= 4) ? dark : col);
-            }
-        }
-        if (r >= 4) {
-            putPixel(cx - r / 3, cy - r / 3, C15(31, 31, 31));
-            if (r >= 8) {
-                putPixel(cx - r / 3 + 1, cy - r / 3, C15(31, 31, 31));
-                putPixel(cx - r / 3, cy - r / 3 + 1, C15(29, 30, 31));
-            }
-        }
-        return;
-    }
-
-    if (item >= shapeCount) return;
-    const ShapeDef* s = &shapeTable[item];
-    u16 outline = C15(4, 5, 8);
-    u16 layerAO = C15(10, 11, 14);
-
-    if (r <= 3) {
-        for (int dy = -r; dy < r; dy++) {
-            for (int dx = -r; dx < r; dx++) {
-                int q = (dx >= 0) ? ((dy < 0) ? 0 : 1) : ((dy >= 0) ? 2 : 3);
-                for (int l = 3; l >= 0; l--) {
-                    if (quadShape(s->layer[l], q)) {
-                        putPixel(cx + dx, cy + dy, getColorRGB(quadColor(s->layer[l], q)));
-                        break;
+    if (item == ITEM_NONE || r <= 0) return;
+    const int samples = 4, total = 16, r16 = r * 16;
+    const u16 outline = C15(4, 5, 8);
+    for (int py = cy-r-1; py <= cy+r; py++) {
+        if (py < 0 || py >= clipMaxY) continue;
+        for (int px = cx-r-1; px <= cx+r; px++) {
+            if (px < 0 || px >= SCREEN_W) continue;
+            int edgeCount = 0, colorCount[8] = {0,0,0,0,0,0,0,0};
+            u16 colorValue[8] = {0,0,0,0,0,0,0,0};
+            for (int sy = 0; sy < samples; sy++) for (int sx = 0; sx < samples; sx++) {
+                int x16=(px-cx)*16+sx*4+2-8, y16=(py-cy)*16+sy*4+2-8;
+                int ax=(x16<0)?-x16:x16, ay=(y16<0)?-y16:y16;
+                int q=(x16>=0)?((y16<0)?0:1):((y16>=0)?2:3);
+                int hit=0, edge=0; u16 col=0;
+                if (isPaint(item)) {
+                    hit=(x16*x16+y16*y16<=r16*r16);
+                    if(hit){int inner=(r>2)?r16-16:r16;edge=(x16*x16+y16*y16>=inner*inner);col=getColorRGB(paintColorID(item));}
+                } else if (item < shapeCount) {
+                    const ShapeDef* sh=&shapeTable[item]; int st=0,ci=0;
+                    for(int l=3;l>=0;l--){int candidate=quadShape(sh->layer[l],q);if(candidate){st=candidate;ci=quadColor(sh->layer[l],q);break;}}
+                    if(st){
+                        hit=vectorShapeInside(st,q,ax,ay,r16);
+                        if(hit){edge=!vectorShapeInside(st,q,ax+12,ay,r16)||!vectorShapeInside(st,q,ax,ay+12,r16)||ax<7||ay<7;col=getColorRGB(ci);}
                     }
                 }
-            }
-        }
-        return;
-    }
-
-    for (int l = 0; l < 4; l++) {
-        u32 lv = s->layer[l];
-        if (lv == 0) break;
-
-        int lr = (r * (100 - l * 22)) / 100;
-        if (lr < 2) lr = 2;
-        int thick = (lr >= 14) ? 2 : 1;
-        int rOut2 = lr * lr - lr;
-        int rIn2 = (lr - thick) * (lr - thick) - (lr - thick);
-
-        // حلقة ظل خفيفة تحت الطبقة العلوية لإبراز الارتفاع الحقيقي
-        if (l > 0 && r >= 12) {
-            int sr = lr + 1;
-            int srOut2 = sr * sr - sr;
-            for (int dy = -sr; dy < sr; dy++) {
-                for (int dx = -sr; dx < sr; dx++) {
-                    int q = (dx >= 0) ? ((dy < 0) ? 0 : 1) : ((dy >= 0) ? 2 : 3);
-                    if (!quadShape(lv, q)) continue;
-                    int rx = (dx >= 0) ? dx : (-dx - 1);
-                    int ry = (dy >= 0) ? dy : (-dy - 1);
-                    if (rx * rx + ry * ry <= srOut2) putPixel(cx + dx + 1, cy + dy + 1, layerAO);
+                if(hit){
+                    if(edge) edgeCount++;
+                    else {int k=0;while(k<8&&colorValue[k]&&colorValue[k]!=col)k++;if(k<8){colorValue[k]=col;colorCount[k]++;}}
                 }
             }
-        }
-
-        for (int dy = -lr; dy < lr; dy++) {
-            for (int dx = -lr; dx < lr; dx++) {
-                int q = (dx >= 0) ? ((dy < 0) ? 0 : 1) : ((dy >= 0) ? 2 : 3);
-                int st = quadShape(lv, q);
-                if (st == 0) continue;
-
-                int rx = (dx >= 0) ? dx : (-dx - 1);
-                int ry = (dy >= 0) ? dy : (-dy - 1);
-                int inside = 0, edge = 0;
-
-                if (st == SHAPE_CIRCLE) {
-                    int d2 = rx * rx + ry * ry;
-                    if (d2 <= rOut2) {
-                        inside = 1;
-                        if (d2 > rIn2 || rx < 1 || ry < 1) edge = 1;
-                    }
-                } else if (st == SHAPE_SQUARE) {
-                    inside = 1;
-                    if (rx >= lr - thick || ry >= lr - thick || rx < 1 || ry < 1) edge = 1;
-                } else if (st == SHAPE_STAR) {
-                    if (2 * ry <= lr + rx && 2 * rx <= lr + ry) {
-                        inside = 1;
-                        if (rx >= lr - thick || ry >= lr - thick ||
-                            rx < 1 || ry < 1 ||
-                            2 * ry > lr + rx - 2 * thick ||
-                            2 * rx > lr + ry - 2 * thick) edge = 1;
-                    }
-                } else if (st == SHAPE_WINDMILL) {
-                    int u, v;
-                    if (q == 0)      { u = -dy - 1; v = dx; }
-                    else if (q == 1) { u = dx;      v = dy; }
-                    else if (q == 2) { u = dy;      v = -dx - 1; }
-                    else             { u = -dx - 1; v = -dy - 1; }
-                    if (2 * v <= lr + u) {
-                        inside = 1;
-                        if (u >= lr - thick || v >= lr - thick ||
-                            u < 1 || v < 1 ||
-                            2 * v > lr + u - 2 * thick) edge = 1;
-                    }
+            int covered=edgeCount;
+            for(int k=0;k<8;k++) covered+=colorCount[k];
+            if(covered){
+                u16 bg=curFB[py*SCREEN_W+px];
+                int rr=(bg&31)*(total-covered)+(outline&31)*edgeCount;
+                int gg=((bg>>5)&31)*(total-covered)+((outline>>5)&31)*edgeCount;
+                int bb=((bg>>10)&31)*(total-covered)+((outline>>10)&31)*edgeCount;
+                for(int k=0;k<8;k++) if(colorCount[k]){
+                    rr+=(colorValue[k]&31)*colorCount[k];
+                    gg+=((colorValue[k]>>5)&31)*colorCount[k];
+                    bb+=((colorValue[k]>>10)&31)*colorCount[k];
                 }
-
-                if (inside) {
-                    putPixel(cx + dx, cy + dy, edge ? outline : getColorRGB(quadColor(lv, q)));
-                }
+                putPixel(px,py,(u16)(RGB15((rr+8)/total,(gg+8)/total,(bb+8)/total)|BIT(15)));
             }
         }
     }
-
 }
 
 static void drawLayerCodes(int cx, int startY, u16 id) {

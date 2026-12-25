@@ -798,7 +798,7 @@ static void drawShapeShadow(int cx, int cy, int r, u16 item, u16 scol) {
     (void)cx; (void)cy; (void)r; (void)item; (void)scol;
 }
 
-// 4x supersampled vector rasterizer: smooth edges while keeping native DS framebuffer.
+// Optimized 2x2 vector edge rasterizer for Nintendo DS performance.
 
 // Coordinates are in 1/16 pixel units. Each quadrant is an independent shape piece.
 static int vectorShapeInside(int st, int q, int rx, int ry, int r16) {
@@ -816,48 +816,104 @@ static int vectorShapeInside(int st, int q, int rx, int ry, int r16) {
 
 static void drawShape(int cx, int cy, int r, u16 item) {
     if (item == ITEM_NONE || r <= 0) return;
-    const int samples = 4, total = 16, r16 = r * 16;
+
+    /* 2x2 edge sampling: four samples per pixel instead of sixteen. */
+    const int total = 4;
+    const int r16 = r * 16;
     const u16 outline = C15(4, 5, 8);
-    for (int py = cy-r-1; py <= cy+r; py++) {
-        if (py < 0 || py >= clipMaxY) continue;
-        for (int px = cx-r-1; px <= cx+r; px++) {
-            if (px < 0 || px >= SCREEN_W) continue;
-            int edgeCount = 0, colorCount[8] = {0,0,0,0,0,0,0,0};
-            u16 colorValue[8] = {0,0,0,0,0,0,0,0};
-            for (int sy = 0; sy < samples; sy++) for (int sx = 0; sx < samples; sx++) {
-                int x16=(px-cx)*16+sx*4+2-8, y16=(py-cy)*16+sy*4+2-8;
-                int ax=(x16<0)?-x16:x16, ay=(y16<0)?-y16:y16;
-                int q=(x16>=0)?((y16<0)?0:1):((y16>=0)?2:3);
-                int hit=0, edge=0; u16 col=0;
-                if (isPaint(item)) {
-                    hit=(x16*x16+y16*y16<=r16*r16);
-                    if(hit){int inner=(r>2)?r16-16:r16;edge=(x16*x16+y16*y16>=inner*inner);col=getColorRGB(paintColorID(item));}
-                } else if (item < shapeCount) {
-                    const ShapeDef* sh=&shapeTable[item]; int st=0,ci=0;
-                    for(int l=3;l>=0;l--){int candidate=quadShape(sh->layer[l],q);if(candidate){st=candidate;ci=quadColor(sh->layer[l],q);break;}}
-                    if(st){
-                        hit=vectorShapeInside(st,q,ax,ay,r16);
-                        if(hit){edge=!vectorShapeInside(st,q,ax+12,ay,r16)||!vectorShapeInside(st,q,ax,ay+12,r16)||ax<7||ay<7;col=getColorRGB(ci);}
-                    }
-                }
-                if(hit){
-                    if(edge) edgeCount++;
-                    else {int k=0;while(k<8&&colorValue[k]&&colorValue[k]!=col)k++;if(k<8){colorValue[k]=col;colorCount[k]++;}}
+    int shapeType[4] = {0, 0, 0, 0};
+    int shapeColor[4] = {0, 0, 0, 0};
+    int painted = isPaint(item);
+    u16 paintCol = painted ? getColorRGB(paintColorID(item)) : 0;
+
+    /* Resolve the visible layer once per quadrant, not once per sample. */
+    if (!painted && item < shapeCount) {
+        const ShapeDef* sh = &shapeTable[item];
+        for (int q = 0; q < 4; q++) {
+            for (int l = 3; l >= 0; l--) {
+                int st = quadShape(sh->layer[l], q);
+                if (st) {
+                    shapeType[q] = st;
+                    shapeColor[q] = quadColor(sh->layer[l], q);
+                    break;
                 }
             }
-            int covered=edgeCount;
-            for(int k=0;k<8;k++) covered+=colorCount[k];
-            if(covered){
-                u16 bg=curFB[py*SCREEN_W+px];
-                int rr=(bg&31)*(total-covered)+(outline&31)*edgeCount;
-                int gg=((bg>>5)&31)*(total-covered)+((outline>>5)&31)*edgeCount;
-                int bb=((bg>>10)&31)*(total-covered)+((outline>>10)&31)*edgeCount;
-                for(int k=0;k<8;k++) if(colorCount[k]){
-                    rr+=(colorValue[k]&31)*colorCount[k];
-                    gg+=((colorValue[k]>>5)&31)*colorCount[k];
-                    bb+=((colorValue[k]>>10)&31)*colorCount[k];
+        }
+    }
+
+    for (int py = cy - r - 1; py <= cy + r; py++) {
+        if (py < 0 || py >= clipMaxY) continue;
+        for (int px = cx - r - 1; px <= cx + r; px++) {
+            if (px < 0 || px >= SCREEN_W) continue;
+
+            int edgeCount = 0;
+            int colorCount[4] = {0, 0, 0, 0};
+            u16 colorValue[4] = {0, 0, 0, 0};
+
+            /* Four sub-pixel samples are enough for a clean DS-sized edge. */
+            for (int sy = 0; sy < 2; sy++) {
+                for (int sx = 0; sx < 2; sx++) {
+                    int x16 = (px - cx) * 16 + sx * 8 + 4 - 8;
+                    int y16 = (py - cy) * 16 + sy * 8 + 4 - 8;
+                    int ax = (x16 < 0) ? -x16 : x16;
+                    int ay = (y16 < 0) ? -y16 : y16;
+                    int q = (x16 >= 0) ? ((y16 < 0) ? 0 : 1)
+                                       : ((y16 >= 0) ? 2 : 3);
+                    int hit = 0, edge = 0;
+                    u16 col = 0;
+
+                    if (painted) {
+                        int d2 = x16 * x16 + y16 * y16;
+                        hit = (d2 <= r16 * r16);
+                        if (hit) {
+                            int inner = (r > 2) ? r16 - 16 : r16;
+                            edge = (d2 >= inner * inner);
+                            col = paintCol;
+                        }
+                    } else {
+                        int st = shapeType[q];
+                        if (st) {
+                            hit = vectorShapeInside(st, q, ax, ay, r16);
+                            if (hit) {
+                                edge = !vectorShapeInside(st, q, ax + 12, ay, r16) ||
+                                       !vectorShapeInside(st, q, ax, ay + 12, r16) ||
+                                       ax < 7 || ay < 7;
+                                col = getColorRGB(shapeColor[q]);
+                            }
+                        }
+                    }
+
+                    if (hit) {
+                        if (edge) edgeCount++;
+                        else {
+                            int k = 0;
+                            while (k < 4 && colorValue[k] && colorValue[k] != col) k++;
+                            if (k < 4) {
+                                colorValue[k] = col;
+                                colorCount[k]++;
+                            }
+                        }
+                    }
                 }
-                putPixel(px,py,(u16)(RGB15((rr+8)/total,(gg+8)/total,(bb+8)/total)|BIT(15)));
+            }
+
+            int covered = edgeCount;
+            for (int k = 0; k < 4; k++) covered += colorCount[k];
+            if (covered) {
+                u16 bg = curFB[py * SCREEN_W + px];
+                int rr = (bg & 31) * (total - covered) + (outline & 31) * edgeCount;
+                int gg = ((bg >> 5) & 31) * (total - covered) + ((outline >> 5) & 31) * edgeCount;
+                int bb = ((bg >> 10) & 31) * (total - covered) + ((outline >> 10) & 31) * edgeCount;
+                for (int k = 0; k < 4; k++) {
+                    if (colorCount[k]) {
+                        rr += (colorValue[k] & 31) * colorCount[k];
+                        gg += ((colorValue[k] >> 5) & 31) * colorCount[k];
+                        bb += ((colorValue[k] >> 10) & 31) * colorCount[k];
+                    }
+                }
+                putPixel(px, py, (u16)(RGB15((rr + 2) / total,
+                                            (gg + 2) / total,
+                                            (bb + 2) / total) | BIT(15)));
             }
         }
     }

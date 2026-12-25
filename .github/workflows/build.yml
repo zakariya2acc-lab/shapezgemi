@@ -12,20 +12,62 @@ jobs:
       - name: Download project code
         uses: actions/checkout@v4
 
-      - name: Prepare official NDS Makefile
+      - name: Prepare official NDS Makefile and test ROM
         run: |
-          MAKEFILE_PATH=$(find /opt/devkitpro/examples/nds -path "*hello_world/Makefile" 2>/dev/null | head -n 1)
-          if [ -z "$MAKEFILE_PATH" ]; then
+          if [ ! -f /opt/devkitpro/examples/nds/hello_world/Makefile ]; then
             dkp-pacman -Sy --noconfirm nds-examples
-            MAKEFILE_PATH=$(find /opt/devkitpro/examples/nds -path "*hello_world/Makefile" 2>/dev/null | head -n 1)
           fi
-          cp "$MAKEFILE_PATH" ./Makefile
+          MAKEFILE_PATH=/opt/devkitpro/examples/nds/hello_world/Makefile
+          if [ ! -f "$MAKEFILE_PATH" ]; then
+            MAKEFILE_PATH=$(find /opt/devkitpro/examples/nds -maxdepth 4 -name Makefile -path "*hello_world*" 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$MAKEFILE_PATH" ]; then
+            echo "ERROR: Could not find hello_world Makefile"
+            exit 1
+          fi
+          cp -f "$MAKEFILE_PATH" ./Makefile
 
-      - name: Compile .nds game
+          HELLO_DIR=$(dirname "$MAKEFILE_PATH")
+          rm -rf /tmp/hello_test
+          cp -r "$HELLO_DIR" /tmp/hello_test
+          if make -C /tmp/hello_test; then
+            HELLO_NDS=$(find /tmp/hello_test -maxdepth 1 -name "*.nds" | head -n 1)
+            if [ -n "$HELLO_NDS" ]; then
+              cp "$HELLO_NDS" ./official-hello-world.nds
+            fi
+          fi
+
+      - name: Compile shapez-dsi.nds
         run: make
 
-      - name: Save .nds file for download
+      - name: Collect build diagnostics
+        run: |
+          {
+            echo "=== Source Files ==="
+            ls -lh source/ 2>/dev/null || true
+            echo ""
+            echo "=== Packages ==="
+            dkp-pacman -Q libnds calico nds-examples devkitARM ndstool 2>/dev/null || true
+            echo ""
+            echo "=== Output Files ==="
+            ls -lh *.nds 2>/dev/null || true
+            echo ""
+            echo "=== ROM Headers ==="
+            for f in *.nds; do
+              [ -f "$f" ] || continue
+              echo "--- $f ---"
+              ndstool -i "$f" 2>/dev/null || true
+            done
+            echo ""
+            echo "=== Makefile ==="
+            cat ./Makefile
+          } > build-info.txt
+          cat build-info.txt
+
+      - name: Save .nds files and diagnostics
         uses: actions/upload-artifact@v4
         with:
           name: shapez-dsi-test
-          path: "*.nds"
+          path: |
+            *.nds
+            build-info.txt

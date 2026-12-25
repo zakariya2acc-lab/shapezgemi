@@ -817,16 +817,13 @@ static int vectorShapeInside(int st, int q, int rx, int ry, int r16) {
 static void drawShape(int cx, int cy, int r, u16 item) {
     if (item == ITEM_NONE || r <= 0) return;
 
-    /* 2x2 edge sampling: four samples per pixel instead of sixteen. */
-    const int total = 4;
     const int r16 = r * 16;
     const u16 outline = C15(4, 5, 8);
     int shapeType[4] = {0, 0, 0, 0};
-    int shapeColor[4] = {0, 0, 0, 0};
+    u16 shapeColor[4] = {0, 0, 0, 0};
     int painted = isPaint(item);
     u16 paintCol = painted ? getColorRGB(paintColorID(item)) : 0;
 
-    /* Resolve the visible layer once per quadrant, not once per sample. */
     if (!painted && item < shapeCount) {
         const ShapeDef* sh = &shapeTable[item];
         for (int q = 0; q < 4; q++) {
@@ -834,87 +831,79 @@ static void drawShape(int cx, int cy, int r, u16 item) {
                 int st = quadShape(sh->layer[l], q);
                 if (st) {
                     shapeType[q] = st;
-                    shapeColor[q] = quadColor(sh->layer[l], q);
+                    shapeColor[q] = getColorRGB(quadColor(sh->layer[l], q));
                     break;
                 }
             }
         }
     }
 
+    /* Fast interior fill: only edge pixels use 2x2 coverage sampling. */
     for (int py = cy - r - 1; py <= cy + r; py++) {
         if (py < 0 || py >= clipMaxY) continue;
+        int y16 = (py - cy) * 16;
+        int ay = (y16 < 0) ? -y16 : y16;
         for (int px = cx - r - 1; px <= cx + r; px++) {
             if (px < 0 || px >= SCREEN_W) continue;
+            int x16 = (px - cx) * 16;
+            int ax = (x16 < 0) ? -x16 : x16;
+            int q = (x16 >= 0) ? ((y16 < 0) ? 0 : 1)
+                               : ((y16 >= 0) ? 2 : 3);
+            int st = painted ? SHAPE_CIRCLE : shapeType[q];
+            if (!st) continue;
 
-            int edgeCount = 0;
-            int colorCount[4] = {0, 0, 0, 0};
-            u16 colorValue[4] = {0, 0, 0, 0};
+            int hit = painted ? (ax * ax + ay * ay <= r16 * r16)
+                              : vectorShapeInside(st, q, ax, ay, r16);
+            if (!hit) continue;
 
-            /* Four sub-pixel samples are enough for a clean DS-sized edge. */
+            /* Most pixels are interior: write once, without blending math. */
+            int nearEdge;
+            if (st == SHAPE_CIRCLE) {
+                int d2 = ax * ax + ay * ay;
+                int inner = r16 - 16;
+                nearEdge = d2 >= inner * inner;
+            } else {
+                nearEdge = (ax >= r16 - 16 || ay >= r16 - 16 ||
+                            !vectorShapeInside(st, q, ax + 12, ay, r16) ||
+                            !vectorShapeInside(st, q, ax, ay + 12, r16));
+            }
+
+            u16 baseCol = painted ? paintCol : shapeColor[q];
+            int edge = painted ? (ax * ax + ay * ay >= (r16 - 16) * (r16 - 16))
+                               : (!vectorShapeInside(st, q, ax + 12, ay, r16) ||
+                                  !vectorShapeInside(st, q, ax, ay + 12, r16) || ax < 7 || ay < 7);
+            if (!nearEdge) {
+                curFB[py * SCREEN_W + px] = baseCol;
+                continue;
+            }
+
+            int coverage = 0, edgeCoverage = 0;
             for (int sy = 0; sy < 2; sy++) {
                 for (int sx = 0; sx < 2; sx++) {
-                    int x16 = (px - cx) * 16 + sx * 8 + 4 - 8;
-                    int y16 = (py - cy) * 16 + sy * 8 + 4 - 8;
-                    int ax = (x16 < 0) ? -x16 : x16;
-                    int ay = (y16 < 0) ? -y16 : y16;
-                    int q = (x16 >= 0) ? ((y16 < 0) ? 0 : 1)
-                                       : ((y16 >= 0) ? 2 : 3);
-                    int hit = 0, edge = 0;
-                    u16 col = 0;
-
-                    if (painted) {
-                        int d2 = x16 * x16 + y16 * y16;
-                        hit = (d2 <= r16 * r16);
-                        if (hit) {
-                            int inner = (r > 2) ? r16 - 16 : r16;
-                            edge = (d2 >= inner * inner);
-                            col = paintCol;
-                        }
-                    } else {
-                        int st = shapeType[q];
-                        if (st) {
-                            hit = vectorShapeInside(st, q, ax, ay, r16);
-                            if (hit) {
-                                edge = !vectorShapeInside(st, q, ax + 12, ay, r16) ||
-                                       !vectorShapeInside(st, q, ax, ay + 12, r16) ||
-                                       ax < 7 || ay < 7;
-                                col = getColorRGB(shapeColor[q]);
-                            }
-                        }
-                    }
-
-                    if (hit) {
-                        if (edge) edgeCount++;
-                        else {
-                            int k = 0;
-                            while (k < 4 && colorValue[k] && colorValue[k] != col) k++;
-                            if (k < 4) {
-                                colorValue[k] = col;
-                                colorCount[k]++;
-                            }
-                        }
+                    int sx16 = x16 + sx * 8 - 4;
+                    int sy16 = y16 + sy * 8 - 4;
+                    int sax = (sx16 < 0) ? -sx16 : sx16;
+                    int say = (sy16 < 0) ? -sy16 : sy16;
+                    int sq = (sx16 >= 0) ? ((sy16 < 0) ? 0 : 1)
+                                         : ((sy16 >= 0) ? 2 : 3);
+                    int sampleHit = painted ? (sax * sax + say * say <= r16 * r16)
+                                            : vectorShapeInside(st, sq, sax, say, r16);
+                    if (sampleHit) {
+                        coverage++;
+                        int sampleEdge = painted
+                            ? (sax * sax + say * say >= (r16 - 16) * (r16 - 16))
+                            : (!vectorShapeInside(st, sq, sax + 12, say, r16) ||
+                               !vectorShapeInside(st, sq, sax, say + 12, r16) || sax < 7 || say < 7);
+                        if (sampleEdge) edgeCoverage++;
                     }
                 }
             }
-
-            int covered = edgeCount;
-            for (int k = 0; k < 4; k++) covered += colorCount[k];
-            if (covered) {
-                u16 bg = curFB[py * SCREEN_W + px];
-                int rr = (bg & 31) * (total - covered) + (outline & 31) * edgeCount;
-                int gg = ((bg >> 5) & 31) * (total - covered) + ((outline >> 5) & 31) * edgeCount;
-                int bb = ((bg >> 10) & 31) * (total - covered) + ((outline >> 10) & 31) * edgeCount;
-                for (int k = 0; k < 4; k++) {
-                    if (colorCount[k]) {
-                        rr += (colorValue[k] & 31) * colorCount[k];
-                        gg += ((colorValue[k] >> 5) & 31) * colorCount[k];
-                        bb += ((colorValue[k] >> 10) & 31) * colorCount[k];
-                    }
-                }
-                putPixel(px, py, (u16)(RGB15((rr + 2) / total,
-                                            (gg + 2) / total,
-                                            (bb + 2) / total) | BIT(15)));
-            }
+            if (coverage == 0) continue;
+            u16 bg = curFB[py * SCREEN_W + px];
+            int rr = (bg & 31) * (4 - coverage) + (outline & 31) * edgeCoverage + (baseCol & 31) * (coverage - edgeCoverage);
+            int gg = ((bg >> 5) & 31) * (4 - coverage) + ((outline >> 5) & 31) * edgeCoverage + ((baseCol >> 5) & 31) * (coverage - edgeCoverage);
+            int bb = ((bg >> 10) & 31) * (4 - coverage) + ((outline >> 10) & 31) * edgeCoverage + ((baseCol >> 10) & 31) * (coverage - edgeCoverage);
+            curFB[py * SCREEN_W + px] = (u16)(RGB15((rr + 2) / 4, (gg + 2) / 4, (bb + 2) / 4) | BIT(15));
         }
     }
 }
@@ -2422,16 +2411,22 @@ int main(void) {
         }
         if (topTab == TAB_MAP && (animFrame % 12 == 0)) topDirty = 1;
 
-        renderGrid();
-        renderToolbar();
-        int updateTop = topDirty;
-        if (updateTop) renderTopScreen();
+        /* Rendering is the expensive part on DS: present every second frame.
+           Input and simulation still run in the main loop. */
+        if ((animFrame & 1) == 0) {
+            renderGrid();
+            renderToolbar();
+            int updateTop = topDirty;
+            if (updateTop) renderTopScreen();
 
-        swiWaitForVBlank();
-        copyFB(VRAM_A, mainFB);
-        if (updateTop) {
-            copyFB(topVram, topFB);
-            topDirty = 0;
+            swiWaitForVBlank();
+            copyFB(VRAM_A, mainFB);
+            if (updateTop) {
+                copyFB(topVram, topFB);
+                topDirty = 0;
+            }
+        } else {
+            swiWaitForVBlank();
         }
     }
     return 0;
